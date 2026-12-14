@@ -1,0 +1,20 @@
+# 二期大作业 CI 模板（GitHub Actions）
+# 用法：把本文件移动到仓库的 .github/workflows/ci.yml
+# 每次 push / PR 自动运行：单元测试 + 四场历史洪水回归检查
+name: ci
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: 安装依赖
+        run: pip install -r requirements.txt
+      - name: 单元测试（水量平衡等断言）
+        run: pytest tests/ -q
+      - name: 回归测试（四场已知洪水重考一遍）
+        run: python tests/regression.py
+        # regression.py 建议逻辑：读取四场基线 DC，任何一场下降超过 0.01 则退出码非 0
