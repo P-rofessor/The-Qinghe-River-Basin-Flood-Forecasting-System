@@ -1,5 +1,6 @@
 """Local single-process teaching service for the Qinghe basin."""
 import asyncio
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import asynccontextmanager, contextmanager, closing, suppress
 from hashlib import sha256
 from io import BytesIO
@@ -40,6 +41,7 @@ def audit(db, action, ref):
 def initialize():
     with transaction() as db:
         for schema in [
+            "quality(id integer primary key, at text default current_timestamp, event text, status text, detail text, digest text)",
             "events(name text primary key, csv blob, state text)",
             "plans(id integer primary key, name text, params text, active integer, deleted integer default 0)",
             "runs(id integer primary key, event text, plan integer, snapshot text, result text, signed text, created text default current_timestamp)",
@@ -99,10 +101,20 @@ def compute(s):
     raw = q.copy()
     i = s["cutoff"]
     if i is not None:
-        # Only the observation at issue time enters the exponentially decaying update.
-        q[i:] = np.maximum(0, q[i:] + (df[FLOW].iloc[i]-q[i])*0.7**np.arange(len(q)-i))
+        # Assimilate each available outlet state. For fixed inflow, the
+        # Muskingum recursion propagates state differences by C2 exactly.
+        k = s["params"]["KE"] * (1 - s["params"]["X"])
+        c2 = (k - 3) / (k + 3)  # half of the six-hour time step
+        delta = 0.0
+        observed = df[FLOW].to_numpy()
+        for t in range(len(q)):
+            predicted = raw[t] + c2 * delta
+            updated = observed[t] if t <= i else max(0.0, predicted)
+            delta = updated - raw[t]
+            if t >= i:
+                q[t] = updated
     peak = int(q.argmax())
-    return dict(times=df["时间"].tolist(), observed=df[FLOW].tolist(), raw=raw.tolist(),
+    return dict(assimilation=None if i is None else dict(steps=i+1, outlet=float(q[i]), c2=c2), times=df["时间"].tolist(), observed=df[FLOW].tolist(), raw=raw.tolist(),
                 flow=q.tolist(), peak=float(q[peak]), peak_time=df["时间"].iloc[peak],
                 alert=sum(int(q[peak]>=limit) for limit in s["limits"]))
 
@@ -134,6 +146,19 @@ def events():
     return EVENTS
 
 
+@app.get("/quality")
+def quality():
+    """Most recent CSV quality checks, newest first."""
+    with transaction() as db:
+        return [dict(r) for r in db.execute("select * from quality order by id desc limit 100")]
+
+
+def record_quality(db, event, content, status, detail):
+    db.execute("insert into quality(event,status,detail,digest) values(?,?,?,?)",
+               (event, status, detail, sha256(content).hexdigest()))
+    audit(db, "质控" + status, event)
+
+
 @app.put("/events/{event}")
 def ingest(event: str, file: UploadFile = File(...)):
     if event not in EVENTS:
@@ -145,9 +170,12 @@ def ingest(event: str, file: UploadFile = File(...)):
         if df.empty or df["时间"].isna().any() or not np.isfinite(df[REQUIRED_COLUMNS[1:]].to_numpy(float)).all():
             raise ValueError("时序为空或含无效观测")
     except (ValueError, TypeError) as err:
+        with transaction() as db:
+            record_quality(db, event, content, "缺测" if "缺测" in str(err) else "异常", str(err))
         raise HTTPException(422, str(err)) from err
     with transaction() as db:
         db.execute("update events set csv=? where name=?", (content,event))
+        record_quality(db, event, content, "正常", f"{len(df)} 个时段")
         audit(db,"数据入库",event)
     return {"rows": len(df)}
 
@@ -173,6 +201,8 @@ def detail(rid: int):
 
 @app.post("/runs/{rid}/sign")
 def sign(rid: int, signer: str=Query(min_length=1)):
+    if not signer.strip():
+        raise HTTPException(422,"签发人不能为空")
     with transaction() as db:
         r = row(db,"select signed from runs where id=?", (rid,))
         if r["signed"]:
@@ -272,6 +302,14 @@ def cancel():
     return {"enabled":False}
 
 
+def scenario(job):
+    df, state, params, sid, factor, shift = job
+    frame = df.copy()
+    cols = [c for c in frame if c.startswith("P_") or c == RAIN]
+    frame[cols] = df[cols].shift(int(shift), fill_value=0) * factor
+    return sid, forward((frame, state), params)[0].tolist()
+
+
 @app.post("/ensemble")
 def ensemble():
     scenarios = pd.read_csv(DATA/"集合预报情景.csv")
@@ -279,16 +317,23 @@ def ensemble():
         e = row(db,"select * from events where name='event2'")
         p = row(db,"select * from plans where active=1")
         df = pd.read_csv(BytesIO(e["csv"]))
-        members = {}
-        for sid,base,factor,shift,_ in scenarios.itertuples(index=False,name=None):
-            frame = df.copy()
-            cols = [c for c in frame if c.startswith("P_") or c==RAIN]
-            frame[cols] = df[cols].shift(int(shift),fill_value=0)*factor
-            q,_ = forward((frame,json.loads(e["state"])),json.loads(p["params"]))
-            members[sid] = q.tolist()
+    jobs = [(df, json.loads(e["state"]), json.loads(p["params"]), sid, factor, shift)
+            for sid, _, factor, shift, _ in scenarios.itertuples(index=False, name=None)]
+    import multiprocessing
+    try:
+        with ProcessPoolExecutor(max_workers=3, mp_context=multiprocessing.get_context("spawn")) as pool:
+            members = dict(pool.map(scenario, jobs))
+        backend = "process"
+    except PermissionError:
+        # Restricted Windows environments can deny multiprocessing pipes.
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            members = dict(pool.map(scenario, jobs))
+        backend = "thread"
+    with transaction() as db:
         matrix = np.array(list(members.values()))
         audit(db,"集合预报",p["id"])
-        return dict(plan=p["id"],times=df["时间"].tolist(),members=members,
+        return dict(backend=backend,plan=p["id"],times=df["时间"].tolist(),members=members,
                     quantiles=dict(zip(["P10","P50","P90"],np.percentile(matrix,[10,50,90],axis=0).tolist())),
                     exceedance=[float(np.mean(matrix.max(axis=1)>=lim)) for lim in LIMITS])
 

@@ -10,3 +10,15 @@ jobs:
           python-version: "3.12"
       - run: pip install -r requirements.txt
       - run: python -m pytest -q
+    # Exercise the submitted image and the browser against a clean named volume.
+      - run: docker compose up --build -d
+      - run: curl --retry 20 --retry-delay 2 --retry-connrefused -fsS http://127.0.0.1:8000/events
+      - run: pip install playwright && python -m playwright install --with-deps chromium
+      - run: python browser_check.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: workbench
+          path: results/*.png
+      - if: always()
+        run: docker compose logs && docker compose down

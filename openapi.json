@@ -37,6 +37,23 @@
         }
       }
     },
+    "/quality": {
+      "get": {
+        "summary": "Quality",
+        "description": "Most recent CSV quality checks, newest first.",
+        "operationId": "quality_quality_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
     "/events/{event}": {
       "put": {
         "summary": "Ingest",

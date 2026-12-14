@@ -1,0 +1,8 @@
+.git
+*.sqlite*
+.testwork
+**/__pycache__
+**/.pytest_cache
+results
+*.xlsx
+docs
