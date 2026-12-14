@@ -1,0 +1,34 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>青河流域洪水预报</title>
+<style>*{box-sizing:border-box}body{font:16px "Microsoft YaHei",sans-serif;background:#f1f5f5;color:#123839;margin:0}main{max-width:1050px;margin:auto;padding:24px}header,section{padding:18px 24px;background:white;margin-bottom:14px;border-radius:8px}header{background:#124c50;color:white}h1,h2{margin:0 0 12px}h2{font-size:19px}button,select,input,textarea{font:inherit;padding:6px;margin:4px;border:1px solid #a8bfbd;border-radius:4px}button{background:#deeeea;cursor:pointer}textarea{width:100%}pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:280px;overflow:auto}canvas{width:100%;height:auto}output{display:block;position:sticky;bottom:0;background:#123839;color:white;padding:9px}label{white-space:nowrap}</style>
+<main><header><h1>青河流域洪水预报</h1>教学模拟 · 青河水文站 · 6 小时时段</header>
+<section><h2>数据与起报</h2><select id="event"></select><input id="csv" type="file" accept=".csv"><button id="upload">校验并入库</button><br>
+<label>校正时段（从 0 开始）<input type="number" id="cut" min="0" placeholder="留空使用原预报"></label><button id="start">立即起报</button><br>
+<label>起报间隔（秒）<input id="interval" type="number" min="1" value="3600"></label><button id="schedule">启用定时起报</button><button id="stop">停止定时</button></section>
+<section><h2>预报产品</h2><select id="history"></select><button id="show">查看过程线</button><button id="replay">回放比对</button><input id="signer" placeholder="签发人"><button id="sign">签发产品</button>
+<p id="summary"></p><canvas id="plot" width="900" height="280"></canvas><p>绿色为预报，橙色为实测，灰色为校正前预报。横轴为时段，纵轴为流量（m³/s）。</p></section>
+<section><h2>参数方案</h2><select id="plan"></select><button id="active">启用版本</button><button id="del">删除版本</button><input id="name" placeholder="新版本名称"><textarea rows="4" id="params"></textarea><button id="add">保存为新版本</button></section>
+<section><h2>集合预报</h2><button id="ensemble">计算 15 个降雨情景</button><p id="prob"></p><canvas id="fan" width="900" height="280" hidden></canvas></section>
+<section><h2>预警与操作记录</h2><pre id="audit"></pre><a href="/docs">交互式 API 文档</a></section><output id="msg" role="status">正在连接</output></main>
+<script>
+const el=id=>document.getElementById(id),v=id=>el(id).value;
+async function api(path,method='GET',body){let opts={method,body};if(typeof body==='string')opts.headers={'Content-Type':'application/json'};let r=await fetch(path,opts),j=await r.json();if(!r.ok)throw Error(typeof j.detail==='string'?j.detail:JSON.stringify(j.detail));return j}
+function bind(id,fn){el(id).onclick=async()=>{try{await fn();el('msg').textContent='操作完成'}catch(e){el('msg').textContent=e.message}}}
+function options(id,items){el(id).replaceChildren(...items.map(([label,value])=>new Option(label,value)))}
+function chart(id,series){let c=el(id);c.hidden=false;let g=c.getContext('2d'),max=Math.max(1,...series.flat())*1.05;g.clearRect(0,0,900,280);g.font='14px sans-serif';g.fillStyle='#234';for(let i=0;i<=4;i++){let y=248-i*56;g.fillText(Math.round(max*i/4),2,y);g.fillStyle='#e2eae9';g.fillRect(52,y,830,1);g.fillStyle='#234'}series.forEach((s,k)=>{g.beginPath();g.strokeStyle=['#afb6b5','#ce753e','#00796d'][k];g.lineWidth=2;s.forEach((n,i)=>{let x=52+830*i/Math.max(1,s.length-1),y=248-224*n/max;i?g.lineTo(x,y):g.moveTo(x,y)});g.stroke()});g.fillText('0',52,275);g.fillText(series[0].length-1,860,275)}
+let schemes=[],lastAudit=0;
+async function logs(){let rows=await api('/audit?after='+lastAudit);for(let r of rows){el('audit').textContent=r.at+' UTC  '+r.action+'  '+r.ref+'\n'+el('audit').textContent;lastAudit=r.id;if(r.action.endsWith('预警'))el('msg').textContent=r.action+' · 产品 '+r.ref}}
+async function plans(){schemes=await api('/plans');options('plan',schemes.map(p=>[(p.active?'当前 · ':'')+p.name+' #'+p.id,p.id]));el('plan').onchange=()=>el('params').value=JSON.stringify(schemes.find(p=>p.id==v('plan')).params,null,2);el('plan').onchange()}
+async function runs(){options('history',(await api('/runs')).map(r=>['#'+r.id+' '+r.event+' '+(r.signed||'待签发'),r.id]))}
+async function show(){let r=await api('/runs/'+v('history'));chart('plot',[r.raw,r.observed,r.flow]);el('summary').textContent='洪峰 '+r.peak.toFixed(2)+' m³/s · '+r.peak_time+' · '+['正常','警戒','保证'][r.alert]+' · '+(r.signed||'待签发')}
+bind('upload',async()=>{let f=new FormData();f.append('file',el('csv').files[0]);await api('/events/'+v('event'),'PUT',f)})
+bind('start',async()=>{await api('/runs?event='+v('event')+(v('cut')?'&cutoff='+v('cut'):''),'POST');await runs();await show()})
+bind('schedule',()=>api('/schedule?event='+v('event')+'&seconds='+v('interval'),'PUT'));bind('stop',()=>api('/schedule','DELETE'))
+bind('show',show);bind('replay',async()=>{let r=await api('/runs/'+v('history')+'/replay','POST');el('summary').textContent=r.matches?'回放结果与签发前保存的预报完全一致':'回放比对发现差异';chart('plot',[r.raw,r.observed,r.flow])})
+bind('sign',async()=>{let id=v('history');await api('/runs/'+id+'/sign?signer='+encodeURIComponent(v('signer')),'POST');await runs();el('history').value=id;await show()})
+bind('add',async()=>{await api('/plans','POST',JSON.stringify({name:v('name'),params:JSON.parse(v('params'))}));await plans()})
+bind('active',async()=>{await api('/plans/'+v('plan')+'/activate','POST');await plans()});bind('del',async()=>{await api('/plans/'+v('plan'),'DELETE');await plans()})
+bind('ensemble',async()=>{let r=await api('/ensemble','POST');chart('fan',Object.values(r.quantiles));el('prob').textContent='灰 P10 / 橙 P50 / 绿 P90 · 洪峰达到警戒、保证流量的情景占比 '+r.exceedance.map(x=>(100*x).toFixed(1)+'%').join('、')})
+const alerts=new EventSource('/alerts/stream'); alerts.onmessage=e=>{let a=JSON.parse(e.data);el('msg').textContent=a.action+' · 产品 '+a.ref};
+async function init(){options('event',(await api('/events')).map(e=>[e,e]));await plans();await runs();if(v('history'))await show();await logs();el('msg').textContent='已连接';setInterval(async()=>{try{await logs();let selected=v('history');await runs();if(selected)el('history').value=selected}catch(e){el('msg').textContent=e.message}},5000)}init().catch(e=>el('msg').textContent=e.message)
+</script></html>
+
